@@ -1,0 +1,1228 @@
+import blenderproc as bproc
+# Single-background variant: one texture per scene, pure nadir camera,
+# no yaw / jitter / tilt. Output rendered at 3840x2160 then cropped to the
+# ground plane's projection to eliminate any edge bleed.
+import argparse
+import glob
+import json
+import math
+import os
+import random
+import sys
+
+import numpy as np
+
+import bpy
+from mathutils import Matrix, Vector
+
+
+"""
+generate_dataset_single.py  --  SUAS 2026 synthetic aerial dataset generator
+                                (single-background variant)
+
+Differences from v9 (4-background version):
+  - Ground is a SINGLE textured mesh at the texture's real-world footprint
+    (no 2x2 tiling, no mirror mode, no quad-mix mode).
+  - Camera is pure nadir: no yaw, no pitch/roll tilt, no XY/Z jitter.
+  - Camera altitude is computed so its HFOV exactly matches the texture
+    footprint width, so the rendered ground fills the frame edge-to-edge.
+  - Output is still cropped to the ground projection as a safety net against
+    any 1-2 pixel edge bleed from anti-aliasing or float rounding.
+
+Everything else (asset normalization, join-meshes, RLE encoding,
+annotation verification, mannequin orientations, etc.) is identical to v9.
+
+Run with:
+    blenderproc run generate_dataset_single.py -- --num_images 500 --output_dir output_single --seed 42
+"""
+
+
+
+
+# ============================================================================
+# TUNABLES - adjust at top of file only
+# ============================================================================
+
+# ---- SIYI A8 mini camera intrinsics ----------------------------------------
+CAMERA_CONFIG = {
+    "sensor_width_mm":  7.60,
+    "sensor_height_mm": 5.70,
+    "focal_length_mm":  4.51,
+    "image_width_px":   3840,
+    "image_height_px":  2160,
+}
+
+ALTITUDE_BUCKETS = {
+    "low": {
+        "ge_capture_alt_ft":       186.0,
+        "ge_footprint_w_m":        65.04,
+        "ge_footprint_h_m":        47.14,
+        "effective_drone_alt_ft":  186.0,
+        "texture_folder":          "low",
+    },
+    "mid": {
+        "ge_capture_alt_ft":       252.0,
+        "ge_footprint_w_m":        85.33,
+        "ge_footprint_h_m":        64.50,
+        "effective_drone_alt_ft":  252.0,
+        "texture_folder":          "mid",
+    },
+    "high": {
+        "ge_capture_alt_ft":       335.0,
+        "ge_footprint_w_m":        117.62,
+        "ge_footprint_h_m":        82.79,
+        "effective_drone_alt_ft":  335.0,
+        "texture_folder":          "high",
+    },
+}
+
+BUCKET_WEIGHTS = {"low": 1.0, "mid": 0.0, "high": 0.0}
+
+# ---- Camera pose (pure nadir for single-background variant) ----------------
+# Camera is always straight down at origin - no yaw, no tilt, no jitter.
+# This keeps the ground rectangle axis-aligned and filling the frame.
+NADIR_CLEAN_PROB       = 1.0
+NADIR_JITTERED_PROB    = 0.0
+OFFNADIR_PROB          = 0.0
+CAM_XY_JITTER_M        = 0.0
+CAM_Z_JITTER_M         = 0.0
+OFFNADIR_MAX_DEG       = 0.0
+
+# ---- Scene population (bumped up for more spread) -------------------------
+TENTS_PER_SCENE       = (0, 2)
+MANNEQUINS_PER_SCENE  = (0, 3)
+DEBRIS_PER_SCENE      = (4, 14)   # was (2, 10)
+VEGETATION_PER_SCENE  = (5, 16)   # was (3, 12)
+
+NEGATIVE_IMAGE_RATIO       = 0.10
+TENT_PRESENCE_PROB         = 1.0
+MANNEQUIN_PRESENCE_PROB    = 1.0
+MANNEQUIN_OCCLUSION_PROB   = 0.30
+
+MANNEQUIN_ORIENTATION_WEIGHTS = {
+    "upright":      0.30,
+    "prone":        0.25,
+    "supine":       0.25,
+    "on_side":      0.20,
+}
+
+# ---- Lighting -------------------------------------------------------------
+SUN_ENERGY_RANGE      = (1.2, 2.5)
+SUN_ELEVATION_RANGE   = (35.0, 70.0)
+SUN_ROTATION_RANGE    = (0.0, 360.0)
+SKY_STRENGTH          = 0.04
+
+# ---- Rendering ------------------------------------------------------------
+CYCLES_SAMPLES        = 32
+USE_DENOISER          = True
+FILM_EXPOSURE         = -0.4
+VIEW_TRANSFORM        = "Filmic"
+LOOK                  = "None"
+
+# ---- Placement collision --------------------------------------------------
+# place_w/h is now computed from CAMERA FRAME (not ground), so 0.90 means
+# objects fill 90% of what the rendered image shows.
+PLACEMENT_RADIUS_FRACTION = 0.90
+MAX_PLACEMENT_ATTEMPTS    = 200   # was 60
+
+# ---- Ground (single texture, cropped output) -------------------------------
+# With camera altitude matching the texture footprint, the ground fills the
+# frame exactly. We still crop a tiny safety margin inward to eliminate any
+# 1-2 pixel edge bleed from anti-aliasing or float rounding.
+CROP_SAFETY_PX            = 8           # pixels trimmed from each edge
+
+# Fraction of each texture edge to clip via UV transform (strips GE HUD labels)
+TEXTURE_EDGE_CROP_FRAC    = 0.10
+
+# Per-class min gap (metres) - reduced so aerial view feels naturally packed.
+MIN_GAP = {
+    "tent": 2.0, "mannequin": 0.8, "vehicles": 2.0, "bags": 0.3,
+    "furniture": 0.6, "containers": 0.6, "ground_clutter": 0.3,
+    "large_ground": 1.0, "vegetation": 0.0,
+}
+
+CANONICAL_SIZES = {
+    "tent":           2.5,
+    "mannequin":      1.75,
+    "vehicles":       4.8,
+    "bags":           0.55,
+    "furniture":      0.85,
+    "containers":     0.85,
+    "ground_clutter": 1.2,
+    "large_ground":   2.2,
+    "vegetation":     1.0,
+}
+
+MAX_SIZE = {
+    "tent":           3.5,
+    "mannequin":      2.0,
+    "vehicles":       6.0,
+    "bags":           1.0,
+    "furniture":      1.2,
+    "containers":     1.5,
+    "ground_clutter": 2.0,
+    "large_ground":   3.0,
+    "vegetation":     1.5,
+}
+
+DEBRIS_SUBCLASSES = [
+    "vehicles", "bags", "furniture", "containers",
+    "ground_clutter", "large_ground",
+]
+
+# ---- COCO annotation categories -------------------------------------------
+# Only these get annotations; everything else stays category_id = 0 (background).
+# The 'name' field is what ends up in coco_annotations.json's categories list.
+COCO_CATEGORIES = {
+    "tent":      {"id": 1, "name": "tent"},
+    "mannequin": {"id": 2, "name": "mannequin"},
+}
+
+
+# ============================================================================
+# PATHS
+# ============================================================================
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSETS_DIR = os.path.join(BASE_DIR, "assets_v3")
+TEXTURES_DIR = os.path.join(BASE_DIR, "ground_textures_v2")
+
+
+# ============================================================================
+# ASSET NORMALIZATION
+# ============================================================================
+
+def clear_scene():
+    bpy.ops.object.select_all(action="SELECT")
+    bpy.ops.object.delete(use_global=False)
+    for coll in (bpy.data.meshes, bpy.data.materials, bpy.data.images,
+                 bpy.data.armatures, bpy.data.lights, bpy.data.cameras,
+                 bpy.data.worlds):
+        for block in list(coll):
+            if block.users == 0:
+                coll.remove(block)
+
+
+def import_asset(filepath):
+    before = set(bpy.data.objects)
+    ext = os.path.splitext(filepath)[1].lower()
+
+    try:
+        if ext in (".glb", ".gltf"):
+            bpy.ops.import_scene.gltf(filepath=os.path.abspath(filepath))
+        elif ext == ".obj":
+            if hasattr(bpy.ops.wm, "obj_import"):
+                bpy.ops.wm.obj_import(filepath=os.path.abspath(filepath))
+            else:
+                bpy.ops.import_scene.obj(filepath=os.path.abspath(filepath))
+        elif ext == ".fbx":
+            bpy.ops.import_scene.fbx(filepath=os.path.abspath(filepath))
+        elif ext == ".stl":
+            if hasattr(bpy.ops.wm, "stl_import"):
+                bpy.ops.wm.stl_import(filepath=os.path.abspath(filepath))
+            else:
+                bpy.ops.import_mesh.stl(filepath=os.path.abspath(filepath))
+        elif ext == ".blend":
+            with bpy.data.libraries.load(os.path.abspath(filepath), link=False) as (src, dst):
+                dst.objects = list(src.objects)
+            for o in dst.objects:
+                if o is not None:
+                    bpy.context.collection.objects.link(o)
+        else:
+            return [], []
+    except Exception as e:
+        print(f"    ! import failed: {e}", flush=True)
+        return [], []
+
+    new_objs = [o for o in bpy.data.objects if o not in before]
+    mesh_objs = [o for o in new_objs if o.type == "MESH"]
+    return new_objs, mesh_objs
+
+
+def world_bbox(mesh_objs):
+    mn = Vector(( math.inf,  math.inf,  math.inf))
+    mx = Vector((-math.inf, -math.inf, -math.inf))
+    found = False
+    for obj in mesh_objs:
+        if obj.type != "MESH" or obj.data is None or not obj.data.vertices:
+            continue
+        mw = obj.matrix_world
+        for corner in obj.bound_box:
+            w = mw @ Vector(corner)
+            mn.x = min(mn.x, w.x); mn.y = min(mn.y, w.y); mn.z = min(mn.z, w.z)
+            mx.x = max(mx.x, w.x); mx.y = max(mx.y, w.y); mx.z = max(mx.z, w.z)
+            found = True
+    return (mn, mx) if found else (None, None)
+
+
+def wrap_under_empty(new_objs, name):
+    empty = bpy.data.objects.new(name, None)
+    bpy.context.scene.collection.objects.link(empty)
+    new_set = set(new_objs)
+    for obj in new_objs:
+        if obj.parent is None or obj.parent not in new_set:
+            mw = obj.matrix_world.copy()
+            obj.parent = empty
+            obj.matrix_parent_inverse = Matrix.Identity(4)
+            obj.matrix_world = mw
+    bpy.context.view_layer.update()
+    return empty
+
+
+def apply_scale_recursive(root):
+    chain = []
+    def collect(o):
+        chain.append(o)
+        for c in o.children:
+            collect(c)
+    collect(root)
+
+    bpy.ops.object.select_all(action="DESELECT")
+    any_selected = False
+    for o in chain:
+        try:
+            o.select_set(True)
+            any_selected = True
+        except Exception:
+            pass
+    if not any_selected:
+        return
+    bpy.context.view_layer.objects.active = root
+    try:
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    except Exception as e:
+        print(f"    (scale apply warning: {e})", flush=True)
+
+
+def normalize_asset(filepath, category):
+    new_objs, mesh_objs = import_asset(filepath)
+    if not mesh_objs:
+        for o in new_objs:
+            try:
+                bpy.data.objects.remove(o, do_unlink=True)
+            except Exception:
+                pass
+        return None
+
+    target = CANONICAL_SIZES.get(category, 1.0)
+
+    mn, mx = world_bbox(mesh_objs)
+    if mn is None:
+        return None
+    dims = mx - mn
+    original_size = max(dims.x, dims.y, dims.z)
+    if original_size <= 1e-9:
+        return None
+
+    uniq = f"__root_{os.path.basename(filepath)}_{random.randint(0, 1 << 30)}"
+    root = wrap_under_empty(new_objs, uniq)
+
+    sf = target / original_size
+    root.scale = (sf, sf, sf)
+    bpy.context.view_layer.update()
+    apply_scale_recursive(root)
+    bpy.context.view_layer.update()
+
+    mn2, mx2 = world_bbox(mesh_objs)
+    if mn2 is None:
+        return None
+    dims2 = mx2 - mn2
+    final_size = max(dims2.x, dims2.y, dims2.z)
+    cap = MAX_SIZE.get(category)
+    if cap is not None and final_size > cap and final_size > 1e-9:
+        cap_sf = cap / final_size
+        root.scale = (cap_sf, cap_sf, cap_sf)
+        bpy.context.view_layer.update()
+        apply_scale_recursive(root)
+        bpy.context.view_layer.update()
+        mn2, mx2 = world_bbox(mesh_objs)
+        dims2 = mx2 - mn2
+        final_size = max(dims2.x, dims2.y, dims2.z)
+
+    return root, mesh_objs, original_size, final_size
+
+
+def join_meshes_into_one(mesh_objs, joined_name):
+    """Join all mesh parts of an asset into a single mesh object.
+
+    Why: glb/gltf files often import as multiple mesh parts (body + hair +
+    clothes for a mannequin; body + poles + guylines for a tent). With
+    map_by=["instance", ...], BlenderProc gives each separate blender object
+    its own instance id, which then becomes its own COCO annotation. Result:
+    multiple overlapping bboxes labelled 'mannequin' stacked on one mannequin.
+
+    Joining them into a single mesh collapses the instance id to one per
+    asset, producing one annotation per asset.
+
+    Returns the surviving mesh object (freshly looked up from bpy.data.objects
+    to guarantee a live reference), or None on failure.
+    """
+    # Filter to live, valid meshes. Using .name lookup catches stale refs.
+    live = []
+    for o in mesh_objs:
+        if o is None:
+            continue
+        try:
+            if o.type != "MESH":
+                continue
+            if o.name not in bpy.data.objects:
+                continue
+            if o.data is None or len(o.data.vertices) == 0:
+                continue
+        except ReferenceError:
+            continue
+        live.append(o)
+
+    if not live:
+        return None
+    if len(live) == 1:
+        live[0].name = joined_name
+        return bpy.data.objects.get(joined_name)
+
+    # Pick the mesh with the most vertices as the join target. The main body
+    # is usually the largest; using a tiny sub-mesh can confuse Blender's
+    # join operator. Using the largest is a safer choice.
+    live.sort(key=lambda o: len(o.data.vertices), reverse=True)
+    target = live[0]
+
+    # Ensure every mesh lives in an accessible collection of the current
+    # view layer. If any of them was parented to an empty that sits outside
+    # the main collection, join() will silently drop those parts.
+    scene_coll = bpy.context.scene.collection
+    for o in live:
+        if not o.users_collection:
+            scene_coll.objects.link(o)
+
+    # Clear selection, set target active, select all participants.
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+    except Exception:
+        pass
+    bpy.context.view_layer.objects.active = target
+    all_selected = True
+    for m in live:
+        try:
+            m.select_set(True)
+        except Exception:
+            all_selected = False
+    if not all_selected:
+        print(f"    (join warning: some meshes could not be selected)", flush=True)
+
+    target_name_before_join = target.name
+
+    try:
+        bpy.ops.object.join()
+    except Exception as e:
+        print(f"    (join failed, falling back to largest mesh alone: {e})", flush=True)
+        # If join failed, target is still the largest intact mesh. Rename it
+        # so the caller's naming expectation holds, then return it.
+        try:
+            target.name = joined_name
+            return bpy.data.objects.get(joined_name)
+        except Exception:
+            return None
+
+    # Re-resolve the surviving object by its post-join name. Blender will
+    # have kept the active object (target) but its python handle can still
+    # be stale in rare cases, so look it up fresh.
+    surviving = bpy.data.objects.get(target_name_before_join)
+    if surviving is None:
+        # Last resort: find any mesh whose name starts with target's prefix.
+        for o in bpy.data.objects:
+            if o.type == "MESH" and o.name.startswith(target_name_before_join.split(".")[0]):
+                surviving = o
+                break
+    if surviving is None:
+        print(f"    (join warning: could not re-resolve joined mesh)", flush=True)
+        return None
+
+    try:
+        surviving.name = joined_name
+    except Exception:
+        pass
+    return bpy.data.objects.get(surviving.name)
+
+
+# ============================================================================
+# ASSET DISCOVERY
+# ============================================================================
+
+def get_files_recursive(folder, exts=(".glb", ".gltf", ".obj", ".fbx", ".stl", ".blend")):
+    if not os.path.isdir(folder):
+        return []
+    out = []
+    for ext in exts:
+        out.extend(glob.glob(os.path.join(folder, "**", f"*{ext}"), recursive=True))
+        out.extend(glob.glob(os.path.join(folder, "**", f"*{ext.upper()}"), recursive=True))
+    return sorted(set(out))
+
+
+def build_asset_index():
+    idx = {
+        "tent":           get_files_recursive(os.path.join(ASSETS_DIR, "tents")),
+        "mannequin":      get_files_recursive(os.path.join(ASSETS_DIR, "mannequins")),
+        "vehicles":       get_files_recursive(os.path.join(ASSETS_DIR, "debris", "vehicles")),
+        "bags":           get_files_recursive(os.path.join(ASSETS_DIR, "debris", "bags")),
+        "furniture":      get_files_recursive(os.path.join(ASSETS_DIR, "debris", "furniture")),
+        "containers":     get_files_recursive(os.path.join(ASSETS_DIR, "debris", "containers")),
+        "ground_clutter": get_files_recursive(os.path.join(ASSETS_DIR, "debris", "ground_clutter")),
+        "large_ground":   get_files_recursive(os.path.join(ASSETS_DIR, "debris", "large_ground")),
+        "vegetation":     get_files_recursive(os.path.join(ASSETS_DIR, "vegetation")),
+    }
+    total = sum(len(v) for v in idx.values())
+    print(f"[assets] {total} files across {len(idx)} categories", flush=True)
+    for k, v in idx.items():
+        print(f"    {k:<16} {len(v):>3}", flush=True)
+    return idx
+
+
+def get_texture_files(bucket_name):
+    folder = os.path.join(TEXTURES_DIR, ALTITUDE_BUCKETS[bucket_name]["texture_folder"])
+    files = []
+    for ext in ("*.jpg", "*.jpeg", "*.png", "*.JPG", "*.JPEG", "*.PNG"):
+        files.extend(glob.glob(os.path.join(folder, ext)))
+        files.extend(glob.glob(os.path.join(folder, "**", ext), recursive=True))
+    return sorted(set(files))
+
+
+# ============================================================================
+# GROUND PLANE + CAMERA
+# ============================================================================
+
+def compute_camera_altitude_for_footprint(footprint_w_m):
+    f = CAMERA_CONFIG["focal_length_mm"]
+    sw = CAMERA_CONFIG["sensor_width_mm"]
+    hfov_rad = 2.0 * math.atan((sw / 2.0) / f)
+    return (footprint_w_m / 2.0) / math.tan(hfov_rad / 2.0)
+
+
+def _make_ground_material(mat_name, texture_path, crop_frac, flip_u=False, flip_v=False):
+    mat = bpy.data.materials.new(name=mat_name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    for n in list(nt.nodes):
+        nt.nodes.remove(n)
+
+    tc   = nt.nodes.new("ShaderNodeTexCoord")
+    mapn = nt.nodes.new("ShaderNodeMapping")
+    tex  = nt.nodes.new("ShaderNodeTexImage")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    out  = nt.nodes.new("ShaderNodeOutputMaterial")
+
+    s = 1.0 - 2.0 * crop_frac
+    tx = crop_frac
+    ty = crop_frac
+    if flip_u:
+        s_u = -s
+        tx_u = 1.0 - crop_frac
+    else:
+        s_u = s
+        tx_u = tx
+    if flip_v:
+        s_v = -s
+        tx_v = 1.0 - crop_frac
+    else:
+        s_v = s
+        tx_v = ty
+
+    mapn.inputs["Scale"].default_value[0] = s_u
+    mapn.inputs["Scale"].default_value[1] = s_v
+    mapn.inputs["Scale"].default_value[2] = 1.0
+    mapn.inputs["Location"].default_value[0] = tx_u
+    mapn.inputs["Location"].default_value[1] = tx_v
+    mapn.inputs["Location"].default_value[2] = 0.0
+
+    tex.image = bpy.data.images.load(os.path.abspath(texture_path))
+    tex.extension = "EXTEND"
+
+    bsdf.inputs["Roughness"].default_value = 0.95
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.2
+
+    nt.links.new(tc.outputs["UV"],      mapn.inputs["Vector"])
+    nt.links.new(mapn.outputs["Vector"], tex.inputs["Vector"])
+    nt.links.new(tex.outputs["Color"],   bsdf.inputs["Base Color"])
+    nt.links.new(bsdf.outputs["BSDF"],   out.inputs["Surface"])
+
+    return mat
+
+
+def _make_tile_mesh(name, x0, y0, x1, y1):
+    mesh = bpy.data.meshes.new(name + "_mesh")
+    verts = [
+        (x0, y0, 0.0),
+        (x1, y0, 0.0),
+        (x1, y1, 0.0),
+        (x0, y1, 0.0),
+    ]
+    faces = [(0, 1, 2, 3)]
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    uv_coords = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for loop_idx, loop in enumerate(mesh.loops):
+        uv_layer.data[loop_idx].uv = uv_coords[loop.vertex_index]
+
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def create_ground_plane(texture_files, width_m, height_m):
+    """Single textured ground mesh at the texture's real-world footprint,
+    centered at origin. With camera at option-A altitude, the ground fills
+    the camera frame edge-to-edge (no tiling needed).
+
+    Returns (ground_obj, mode, picked, [ground_obj]) to keep the v9 signature.
+    """
+    tex_path = random.choice(texture_files)
+    picked = [tex_path]
+    mode = "single"
+
+    obj = _make_tile_mesh(
+        "Ground",
+        -width_m / 2.0, -height_m / 2.0,
+         width_m / 2.0,  height_m / 2.0,
+    )
+    mat = _make_ground_material(
+        mat_name="GroundMat",
+        texture_path=tex_path,
+        crop_frac=TEXTURE_EDGE_CROP_FRAC,
+        flip_u=False,
+        flip_v=False,
+    )
+    obj.data.materials.append(mat)
+    obj["category_id"] = 0
+    obj["name_for_coco"] = "background"
+
+    bpy.context.view_layer.update()
+    return obj, mode, picked, [obj]
+
+
+def setup_camera(blender_alt_m, perturbation_mode):
+    if bpy.context.scene.camera is None:
+        cd = bpy.data.cameras.new("Camera")
+        co = bpy.data.objects.new("Camera", cd)
+        bpy.context.scene.collection.objects.link(co)
+        bpy.context.scene.camera = co
+
+    bproc.camera.set_resolution(CAMERA_CONFIG["image_width_px"],
+                                CAMERA_CONFIG["image_height_px"])
+    cam = bpy.context.scene.camera.data
+    cam.lens = CAMERA_CONFIG["focal_length_mm"]
+    cam.sensor_width = CAMERA_CONFIG["sensor_width_mm"]
+    cam.sensor_height = CAMERA_CONFIG["sensor_height_mm"]
+    cam.sensor_fit = "HORIZONTAL"
+    cam.clip_start = 0.1
+    cam.clip_end = 2000.0
+
+    # Pure nadir: camera straight down over origin, no yaw, no tilt, no jitter.
+    # Every optional branch below is retained but suppressed by the global
+    # perturbation probabilities (NADIR_CLEAN_PROB = 1.0).
+    cx, cy, cz = 0.0, 0.0, blender_alt_m
+    pitch = 0.0
+    roll = 0.0
+    yaw = 0.0
+
+    if perturbation_mode == "jittered_nadir":
+        cx += random.uniform(-CAM_XY_JITTER_M, CAM_XY_JITTER_M)
+        cy += random.uniform(-CAM_XY_JITTER_M, CAM_XY_JITTER_M)
+        cz += random.uniform(-CAM_Z_JITTER_M, CAM_Z_JITTER_M)
+    elif perturbation_mode == "offnadir":
+        pitch = math.radians(random.uniform(-OFFNADIR_MAX_DEG, OFFNADIR_MAX_DEG))
+        roll  = math.radians(random.uniform(-OFFNADIR_MAX_DEG, OFFNADIR_MAX_DEG))
+
+    co = bpy.context.scene.camera
+    co.location = (cx, cy, cz)
+    co.rotation_euler = (pitch, roll, yaw)
+    bpy.context.view_layer.update()
+
+    mw = np.array(co.matrix_world)
+    bproc.camera.add_camera_pose(mw)
+
+
+# ============================================================================
+# LIGHTING
+# ============================================================================
+
+def setup_world_and_sun():
+    scene = bpy.context.scene
+
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    world = scene.world
+    world.use_nodes = True
+    nodes = world.node_tree.nodes
+    links = world.node_tree.links
+    for n in list(nodes):
+        nodes.remove(n)
+
+    sky = nodes.new("ShaderNodeTexSky")
+    sky.sky_type = "NISHITA"
+    sun_elev_deg = random.uniform(*SUN_ELEVATION_RANGE)
+    sun_rot_deg = random.uniform(*SUN_ROTATION_RANGE)
+    sky.sun_elevation = math.radians(sun_elev_deg)
+    sky.sun_rotation = math.radians(sun_rot_deg)
+
+    bg = nodes.new("ShaderNodeBackground")
+    bg.inputs["Strength"].default_value = SKY_STRENGTH
+    out = nodes.new("ShaderNodeOutputWorld")
+    links.new(sky.outputs["Color"], bg.inputs["Color"])
+    links.new(bg.outputs["Background"], out.inputs["Surface"])
+    world["category_id"] = 0
+
+    sd = bpy.data.lights.new("Sun", type="SUN")
+    sd.energy = random.uniform(*SUN_ENERGY_RANGE)
+    sd.color = (1.0, 0.97, 0.92)
+    so = bpy.data.objects.new("Sun", sd)
+    bpy.context.scene.collection.objects.link(so)
+    so.rotation_euler = (
+        math.radians(90.0 - sun_elev_deg),
+        0.0,
+        math.radians(sun_rot_deg),
+    )
+    so.location = (0.0, 0.0, 150.0)
+
+    return {
+        "sun_elevation_deg": sun_elev_deg,
+        "sun_rotation_deg": sun_rot_deg,
+        "sun_energy": sd.energy,
+    }
+
+
+def configure_color_management():
+    scene = bpy.context.scene
+    scene.view_settings.view_transform = VIEW_TRANSFORM
+    scene.view_settings.look = LOOK
+    scene.view_settings.exposure = FILM_EXPOSURE
+    scene.view_settings.gamma = 1.0
+
+
+# ============================================================================
+# RENDERER
+# ============================================================================
+
+def configure_renderer():
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    picked = None
+    for backend in ("OPTIX", "CUDA"):
+        try:
+            prefs.compute_device_type = backend
+            prefs.get_devices()
+            gpu_devices = [d for d in prefs.devices if d.type != "CPU"]
+            if gpu_devices:
+                for d in prefs.devices:
+                    d.use = (d.type != "CPU")
+                picked = backend
+                break
+        except Exception:
+            continue
+
+    if picked:
+        scene.cycles.device = "GPU"
+        scene.cycles.denoiser = "OPTIX" if picked == "OPTIX" else "OPENIMAGEDENOISE"
+        print(f"[renderer] GPU ({picked})", flush=True)
+    else:
+        scene.cycles.device = "CPU"
+        scene.cycles.denoiser = "OPENIMAGEDENOISE"
+        print("[renderer] CPU fallback", flush=True)
+
+    scene.cycles.samples = CYCLES_SAMPLES
+    scene.cycles.use_denoising = USE_DENOISER
+
+
+# ============================================================================
+# PLACEMENT
+# ============================================================================
+
+def footprint_radius(mesh_objs):
+    mn, mx = world_bbox(mesh_objs)
+    if mn is None:
+        return 0.5
+    dx, dy = mx.x - mn.x, mx.y - mn.y
+    return max(0.3, 0.5 * math.sqrt(dx * dx + dy * dy))
+
+
+def find_xy(category, r, placed, place_w, place_h):
+    for _ in range(MAX_PLACEMENT_ATTEMPTS):
+        x = random.uniform(-place_w, place_w)
+        y = random.uniform(-place_h, place_h)
+        if category == "vegetation":
+            return x, y
+        ok = True
+        for it in placed:
+            if it["veg"]:
+                continue
+            gap = max(MIN_GAP.get(category, 1.0), MIN_GAP.get(it["cat"], 1.0))
+            if math.hypot(x - it["x"], y - it["y"]) < (r + it["r"] + gap):
+                ok = False
+                break
+        if ok:
+            return x, y
+    return random.uniform(-place_w, place_w), random.uniform(-place_h, place_h)
+
+
+def drop_to_ground(mesh_objs, root):
+    mn, _ = world_bbox(mesh_objs)
+    if mn is None:
+        return
+    root.location.z -= mn.z
+
+
+def place_asset(root, mesh_objs, category, placed, place_w, place_h, extra_rotation=None):
+    r = footprint_radius(mesh_objs)
+    x, y = find_xy(category, r, placed, place_w, place_h)
+
+    if extra_rotation is not None:
+        rx, ry, rz = extra_rotation
+        root.rotation_euler = (
+            root.rotation_euler.x + rx,
+            root.rotation_euler.y + ry,
+            root.rotation_euler.z + rz,
+        )
+
+    root.rotation_euler = (
+        root.rotation_euler.x,
+        root.rotation_euler.y,
+        root.rotation_euler.z + random.uniform(0.0, 2.0 * math.pi),
+    )
+    root.location = (x, y, root.location.z)
+    bpy.context.view_layer.update()
+
+    drop_to_ground(mesh_objs, root)
+    bpy.context.view_layer.update()
+
+    placed.append({
+        "x": x, "y": y, "r": r, "cat": category,
+        "veg": (category == "vegetation"),
+    })
+    return x, y
+
+
+def sample_mannequin_orientation():
+    keys = list(MANNEQUIN_ORIENTATION_WEIGHTS.keys())
+    weights = [MANNEQUIN_ORIENTATION_WEIGHTS[k] for k in keys]
+    choice = random.choices(keys, weights=weights, k=1)[0]
+
+    if choice == "upright":
+        return choice, (0.0, 0.0, 0.0)
+    if choice == "prone":
+        return choice, (math.radians(90.0), 0.0, 0.0)
+    if choice == "supine":
+        return choice, (math.radians(-90.0), 0.0, 0.0)
+    if choice == "on_side":
+        side_sign = random.choice([-1, 1])
+        return choice, (math.radians(90.0) * side_sign, math.radians(90.0) * side_sign, 0.0)
+    return choice, (0.0, 0.0, 0.0)
+
+
+# ============================================================================
+# ANNOTATION SETUP
+# ============================================================================
+
+def set_annotation_props(root, mesh_objs, cat_id, cat_name):
+    """Set BOTH the category_id custom property AND a name for BlenderProc's
+    map_by=["instance", "class", "name"] pipeline.
+
+    IMPORTANT: the segmap renderer reads custom props from each MESH object
+    (not just the root empty). We set it on every mesh so the writer sees
+    the right category for every pixel the mesh covers.
+
+    The `name` custom property is what ends up in coco categories list.
+    """
+    # Root empty (not strictly required but keeps debugging consistent)
+    root["category_id"] = cat_id
+    root["name_for_coco"] = cat_name
+
+    for o in mesh_objs:
+        o["category_id"] = cat_id
+        # Give every mesh of this instance the SAME name so COCO categories
+        # list collapses to one entry per class rather than one per mesh part.
+        o["name_for_coco"] = cat_name
+
+
+def attach_metadata(root, mesh_objs, filepath, category, major):
+    rel = os.path.relpath(filepath, ASSETS_DIR)
+    base = os.path.splitext(os.path.basename(filepath))[0]
+    clean = "".join(c if (c.isalnum() or c in "_-") else "_" for c in base)[:48]
+    root.name = f"G_{major}_{category}_{clean}"
+    root["source_file"]    = filepath
+    root["source_relpath"] = rel
+    root["asset_category"] = category
+    root["asset_major"]    = major
+    for i, o in enumerate(mesh_objs, 1):
+        o["source_file"]    = filepath
+        o["source_relpath"] = rel
+        o["asset_category"] = category
+        o["asset_major"]    = major
+
+
+# ============================================================================
+# SCENE POPULATION
+# ============================================================================
+
+def populate_scene(asset_idx, place_w, place_h):
+    placed = []
+    records = []
+
+    is_negative = random.random() < NEGATIVE_IMAGE_RATIO
+    mannequin_positions = []
+
+    # Tents
+    if not is_negative and asset_idx["tent"] and random.random() < TENT_PRESENCE_PROB:
+        # 70% chance of 1 tent, 30% chance of 2 tents
+        n_tents = random.choices([1, 2], weights=[0.7, 0.3], k=1)[0]
+        for _ in range(n_tents):
+            fp = random.choice(asset_idx["tent"])
+            res = normalize_asset(fp, "tent")
+            if res is None:
+                continue
+            root, meshes, orig, final = res
+            attach_metadata(root, meshes, fp, "tent", "tent")
+            # Collapse multi-part meshes into one BEFORE setting annotation
+            # props and placing. One blender object = one COCO instance.
+            joined = join_meshes_into_one(meshes, joined_name=f"{root.name}__joined")
+            if joined is None:
+                print(f"    [skip tent] join failed: {os.path.basename(fp)}", flush=True)
+                continue
+            meshes = [joined]
+            set_annotation_props(root, meshes, COCO_CATEGORIES["tent"]["id"],
+                                 COCO_CATEGORIES["tent"]["name"])
+            # Verify the property actually stuck.
+            if joined.get("category_id", 0) != COCO_CATEGORIES["tent"]["id"]:
+                print(f"    [warn tent] category_id failed to set on {joined.name}", flush=True)
+                continue
+            x, y = place_asset(root, meshes, "tent", placed, place_w, place_h)
+            records.append({
+                "type": "tent", "source": fp,
+                "original_size_m": orig, "final_size_m": final,
+                "x": x, "y": y,
+            })
+
+    # Mannequins
+    if not is_negative and asset_idx["mannequin"] and random.random() < MANNEQUIN_PRESENCE_PROB:
+        # 50% chance of 1, 30% chance of 2, 20% chance of 3 mannequins
+        n_mann = random.choices([1, 2, 3], weights=[0.5, 0.3, 0.2], k=1)[0]
+        for _ in range(n_mann):
+            fp = random.choice(asset_idx["mannequin"])
+            res = normalize_asset(fp, "mannequin")
+            if res is None:
+                continue
+            root, meshes, orig, final = res
+            attach_metadata(root, meshes, fp, "mannequin", "mannequin")
+            joined = join_meshes_into_one(meshes, joined_name=f"{root.name}__joined")
+            if joined is None:
+                print(f"    [skip mann] join failed: {os.path.basename(fp)}", flush=True)
+                continue
+            meshes = [joined]
+            set_annotation_props(root, meshes, COCO_CATEGORIES["mannequin"]["id"],
+                                 COCO_CATEGORIES["mannequin"]["name"])
+            if joined.get("category_id", 0) != COCO_CATEGORIES["mannequin"]["id"]:
+                print(f"    [warn mann] category_id failed to set on {joined.name}", flush=True)
+                continue
+            orient, pre_rot = sample_mannequin_orientation()
+            x, y = place_asset(root, meshes, "mannequin", placed, place_w, place_h,
+                               extra_rotation=pre_rot)
+            mannequin_positions.append((x, y))
+            records.append({
+                "type": "mannequin", "source": fp,
+                "original_size_m": orig, "final_size_m": final,
+                "orientation": orient, "x": x, "y": y,
+            })
+
+    # Occluder bushes near mannequins
+    if asset_idx["vegetation"] and mannequin_positions:
+        for (mx, my) in mannequin_positions:
+            if random.random() >= MANNEQUIN_OCCLUSION_PROB:
+                continue
+            fp = random.choice(asset_idx["vegetation"])
+            res = normalize_asset(fp, "vegetation")
+            if res is None:
+                continue
+            root, meshes, orig, final = res
+            attach_metadata(root, meshes, fp, "vegetation", "vegetation")
+            set_annotation_props(root, meshes, 0, "background")
+            off_x = random.uniform(-1.2, 1.2)
+            off_y = random.uniform(-1.2, 1.2)
+            root.rotation_euler = (0, 0, random.uniform(0, 2 * math.pi))
+            root.location = (mx + off_x, my + off_y, root.location.z)
+            bpy.context.view_layer.update()
+            drop_to_ground(meshes, root)
+            bpy.context.view_layer.update()
+            placed.append({
+                "x": mx + off_x, "y": my + off_y,
+                "r": footprint_radius(meshes),
+                "cat": "vegetation", "veg": True,
+            })
+            records.append({
+                "type": "vegetation_occluder", "source": fp,
+                "original_size_m": orig, "final_size_m": final,
+                "x": mx + off_x, "y": my + off_y,
+            })
+
+    # Debris
+    debris_avail = [c for c in DEBRIS_SUBCLASSES if asset_idx.get(c)]
+    if debris_avail:
+        n_debris = random.randint(*DEBRIS_PER_SCENE)
+        for _ in range(n_debris):
+            cat = random.choice(debris_avail)
+            fp = random.choice(asset_idx[cat])
+            res = normalize_asset(fp, cat)
+            if res is None:
+                continue
+            root, meshes, orig, final = res
+            attach_metadata(root, meshes, fp, cat, "debris")
+            set_annotation_props(root, meshes, 0, "background")
+            x, y = place_asset(root, meshes, cat, placed, place_w, place_h)
+            records.append({
+                "type": f"debris/{cat}", "source": fp,
+                "original_size_m": orig, "final_size_m": final,
+                "x": x, "y": y,
+            })
+
+    # Vegetation (scatter)
+    if asset_idx["vegetation"]:
+        n_veg = random.randint(*VEGETATION_PER_SCENE)
+        for _ in range(n_veg):
+            fp = random.choice(asset_idx["vegetation"])
+            res = normalize_asset(fp, "vegetation")
+            if res is None:
+                continue
+            root, meshes, orig, final = res
+            attach_metadata(root, meshes, fp, "vegetation", "vegetation")
+            set_annotation_props(root, meshes, 0, "background")
+            x, y = place_asset(root, meshes, "vegetation", placed, place_w, place_h)
+            sv = random.uniform(0.85, 1.2)
+            root.scale = (sv, sv, sv)
+            bpy.context.view_layer.update()
+            apply_scale_recursive(root)
+            bpy.context.view_layer.update()
+            drop_to_ground(meshes, root)
+            bpy.context.view_layer.update()
+            records.append({
+                "type": "vegetation", "source": fp,
+                "original_size_m": orig, "final_size_m": final,
+                "x": x, "y": y,
+            })
+
+    return records, is_negative
+
+
+def ensure_background_props():
+    """Every visible object must have category_id and name_for_coco set,
+    or the segmap renderer drops them with a warning or confuses mappings.
+    """
+    for obj in bpy.data.objects:
+        if obj.type == "MESH":
+            if "category_id" not in obj:
+                obj["category_id"] = 0
+            if "name_for_coco" not in obj:
+                obj["name_for_coco"] = "background"
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+def pick_bucket():
+    keys = list(BUCKET_WEIGHTS.keys())
+    weights = [BUCKET_WEIGHTS[k] for k in keys]
+    return random.choices(keys, weights=weights, k=1)[0]
+
+
+def pick_camera_perturbation():
+    r = random.random()
+    if r < NADIR_CLEAN_PROB:
+        return "clean_nadir"
+    if r < NADIR_CLEAN_PROB + NADIR_JITTERED_PROB:
+        return "jittered_nadir"
+    return "offnadir"
+
+
+def parse_args():
+    argv = sys.argv
+    if "--" in argv:
+        argv = argv[argv.index("--") + 1:]
+    else:
+        argv = argv[1:] if len(argv) > 1 else []
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--num_images", type=int, default=500)
+    ap.add_argument("--output_dir", type=str, default=os.path.join(BASE_DIR, "output"))
+    ap.add_argument("--seed", type=int, default=42)
+    args, _ = ap.parse_known_args(argv)
+    return args
+
+
+def main():
+    args = parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    metadata_path = os.path.join(args.output_dir, "metadata.jsonl")
+
+    bproc.init()
+    configure_renderer()
+
+    for name, cfg in ALTITUDE_BUCKETS.items():
+        alt = compute_camera_altitude_for_footprint(cfg["ge_footprint_w_m"])
+        cfg["blender_cam_alt_m"] = alt
+        cfg["blender_cam_alt_ft"] = alt / 0.3048
+        cfg["effective_drone_alt_m"] = cfg["effective_drone_alt_ft"] * 0.3048
+        print(f"[bucket {name}] texture {cfg['ge_footprint_w_m']:.1f}x{cfg['ge_footprint_h_m']:.1f} m"
+              f"  ->  blender cam alt {alt:.1f} m ({cfg['blender_cam_alt_ft']:.0f} ft)"
+              f"  labelled as {cfg['effective_drone_alt_ft']:.0f} ft", flush=True)
+
+    asset_idx = build_asset_index()
+    if not any(asset_idx.values()):
+        print("[fatal] no assets found under assets/", flush=True)
+        sys.exit(1)
+
+    textures_by_bucket = {}
+    for name in ALTITUDE_BUCKETS:
+        tex = get_texture_files(name)
+        if not tex:
+            print(f"[warn] no textures in ground_textures/{name}/", flush=True)
+        textures_by_bucket[name] = tex
+
+    print(f"\n[run] generating {args.num_images} images to {args.output_dir}", flush=True)
+
+    meta_f = open(metadata_path, "w")
+
+    for i in range(args.num_images):
+        bucket_name = pick_bucket()
+        if not textures_by_bucket[bucket_name]:
+            fallback = [b for b, t in textures_by_bucket.items() if t]
+            if not fallback:
+                print("[fatal] no textures in any bucket", flush=True)
+                sys.exit(1)
+            bucket_name = fallback[0]
+
+        cfg = ALTITUDE_BUCKETS[bucket_name]
+        gw = cfg["ge_footprint_w_m"]
+        gh = cfg["ge_footprint_h_m"]
+        cam_alt = cfg["blender_cam_alt_m"]
+        cam_frame_w = 2.0 * cam_alt * math.tan(
+            math.atan((CAMERA_CONFIG["sensor_width_mm"] / 2.0) /
+                      CAMERA_CONFIG["focal_length_mm"])
+        )
+        cam_frame_h = cam_frame_w * (CAMERA_CONFIG["image_height_px"] /
+                                     CAMERA_CONFIG["image_width_px"])
+        # Place objects within the camera's visible frame (not the wider tiled ground).
+        place_w = (cam_frame_w / 2.0) * PLACEMENT_RADIUS_FRACTION
+        place_h = (cam_frame_h / 2.0) * PLACEMENT_RADIUS_FRACTION
+
+        clear_scene()
+        bproc.utility.reset_keyframes()
+
+        tex_files = textures_by_bucket[bucket_name]
+        _, tile_mode, tex_paths_used, _ = create_ground_plane(tex_files, gw, gh)
+
+        lighting_info = setup_world_and_sun()
+        configure_color_management()
+
+        records, is_negative = populate_scene(asset_idx, place_w, place_h)
+
+        cam_perturb = pick_camera_perturbation()
+        setup_camera(cam_alt, cam_perturb)
+
+        # Safety net: every mesh must have category_id + name for segmap.
+        ensure_background_props()
+
+        # --- render ---
+        try:
+            data = bproc.renderer.render()
+        except Exception as e:
+            print(f"[img {i}] render failed: {e}", flush=True)
+            continue
+
+        try:
+            # Critical: map_by must include "name" for the COCO writer to
+            # populate the categories list. "class" reads category_id, and
+            # "name" reads name_for_coco (via BlenderProc's attribute lookup).
+            seg = bproc.renderer.render_segmap(
+                map_by=["instance", "class", "name"],
+                default_values={"class": 0, "name": "background"},
+            )
+        except Exception as e:
+            print(f"[img {i}] segmap failed: {e}", flush=True)
+            continue
+
+        # --- crop a small safety inset off every edge of render + segmaps ---
+        # With pure nadir camera at option-A altitude, the rendered ground
+        # should already fill the frame. The inset crop removes any 1-2 px
+        # anti-aliasing / float-rounding bleed at the extreme edges.
+        inset = CROP_SAFETY_PX
+        img_w = CAMERA_CONFIG["image_width_px"]
+        img_h = CAMERA_CONFIG["image_height_px"]
+        u_min, u_max = inset, img_w - inset
+        v_min, v_max = inset, img_h - inset
+        try:
+            cropped_colors = [
+                np.asarray(c)[v_min:v_max, u_min:u_max, ...].copy()
+                for c in data["colors"]
+            ]
+            cropped_segmaps = [
+                np.asarray(s)[v_min:v_max, u_min:u_max].copy()
+                for s in seg["instance_segmaps"]
+            ]
+        except Exception as e:
+            print(f"[img {i}] crop failed: {e}", flush=True)
+            continue
+
+        try:
+            bproc.writer.write_coco_annotations(
+                output_dir=args.output_dir,
+                instance_segmaps=cropped_segmaps,
+                instance_attribute_maps=seg["instance_attribute_maps"],
+                colors=cropped_colors,
+                append_to_existing_output=True,
+                # RLE handles tiny / oddly-shaped masks without the numpy
+                # inhomogeneous-shape crash that polygon mode triggers on
+                # sub-pixel aerial objects. All major detection frameworks
+                # (Detectron2, MMDetection, YOLO) read RLE natively.
+                mask_encoding_format="rle",
+            )
+        except Exception as e:
+            print(f"[img {i}] coco writer failed: {e}", flush=True)
+            continue
+
+        meta = {
+            "image_index": i,
+            "bucket": bucket_name,
+            "is_negative": is_negative,
+            "effective_drone_alt_ft": cfg["effective_drone_alt_ft"],
+            "effective_drone_alt_m":  cfg["effective_drone_alt_m"],
+            "blender_cam_alt_ft": cfg["blender_cam_alt_ft"],
+            "blender_cam_alt_m":  cfg["blender_cam_alt_m"],
+            "ground_plane_m": [gw, gh],
+            "tile_mode": tile_mode,
+            "texture_files": [os.path.relpath(p, BASE_DIR) for p in tex_paths_used],
+            "texture_edge_crop_frac": TEXTURE_EDGE_CROP_FRAC,
+            "cam_perturbation": cam_perturb,
+            "lighting": lighting_info,
+            "objects": records,
+        }
+        meta_f.write(json.dumps(meta) + "\n")
+        meta_f.flush()
+
+        n_targets = sum(1 for r in records if r["type"] in ("tent", "mannequin"))
+        print(f"[img {i+1}/{args.num_images}] bucket={bucket_name} "
+              f"cam={cam_alt:.1f}m ({cfg['effective_drone_alt_ft']:.0f}ft label) "
+              f"perturb={cam_perturb} targets={n_targets} total_objs={len(records)}"
+              f"{' NEGATIVE' if is_negative else ''}", flush=True)
+
+    meta_f.close()
+    print(f"\n[done] output: {args.output_dir}", flush=True)
+    print(f"       images:      {args.output_dir}/images/", flush=True)
+    print(f"       annotations: {args.output_dir}/coco_annotations.json", flush=True)
+    print(f"       metadata:    {metadata_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
